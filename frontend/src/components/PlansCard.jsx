@@ -16,6 +16,15 @@ import Hint from './Hint.jsx';
 export default function PlansCard({ state, api, withRegen, categories = [] }) {
   const gatewayOn = !!state?.gateway?.enabled;
   const plans = state?.plans || [];
+  const sources = state?.sources || [];
+  const sourceNameById = new Map(sources.map((s) => [s.id, s.name]));
+  const mirrorGroups = sources
+    .filter((s) => !s.mirror_of)
+    .map((primary) => ({
+      primary,
+      mirrors: sources.filter((m) => m.mirror_of === primary.id),
+    }))
+    .filter((g) => g.mirrors.length > 0);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form] = Form.useForm();
@@ -26,12 +35,17 @@ export default function PlansCard({ state, api, withRegen, categories = [] }) {
 
   const openDialog = (plan) => {
     setEditing(plan || null);
+    const source_overrides = {};
+    for (const { primary } of mirrorGroups) {
+      source_overrides[primary.id] = plan?.source_overrides?.[primary.id] || '';
+    }
     form.setFieldsValue({
       name: plan?.name || '',
       price_eur: plan ? plan.price_cents / 100 : null,
       billing_period: plan?.billing_period || '',
       category_ids: plan?.category_ids || [],
       max_devices: plan?.max_devices ?? 0,
+      source_overrides,
     });
     setOpen(true);
   };
@@ -44,6 +58,7 @@ export default function PlansCard({ state, api, withRegen, categories = [] }) {
       billing_period: v.billing_period || '',
       category_ids: v.category_ids || [],
       max_devices: Number(v.max_devices) || 0,
+      ...(mirrorGroups.length ? { source_overrides: v.source_overrides || {} } : {}),
     };
     await withRegen(
       'Сохранение тарифа',
@@ -153,6 +168,17 @@ export default function PlansCard({ state, api, withRegen, categories = [] }) {
                       </Typography.Text>
                     )}
                   </div>
+                  {Object.keys(p.source_overrides || {}).length ? (
+                    <div style={{ marginTop: 8 }}>
+                      <Space size={[4, 4]} wrap>
+                        {Object.entries(p.source_overrides).map(([primaryId, mirrorId]) => (
+                          <Tag key={primaryId} color="geekblue">
+                            {`${sourceNameById.get(primaryId) || primaryId} → ${sourceNameById.get(mirrorId) || mirrorId}`}
+                          </Tag>
+                        ))}
+                      </Space>
+                    </div>
+                  ) : null}
                 </Card>
               </Col>
             );
@@ -209,6 +235,22 @@ export default function PlansCard({ state, api, withRegen, categories = [] }) {
           >
             <CategoryPicker categories={sellable} />
           </Form.Item>
+
+          {mirrorGroups.map(({ primary, mirrors }) => (
+            <Form.Item
+              key={primary.id}
+              name={['source_overrides', primary.id]}
+              label={`Источник потоков для «${primary.name}»`}
+              tooltip="Какой вариант источника используют клиенты этого тарифа. Названия каналов и категорий остаются общими, меняются только ссылки на потоки (и доступность каналов, которых нет в зеркале)."
+            >
+              <Select
+                options={[
+                  { value: '', label: `${primary.name} (основной)` },
+                  ...mirrors.map((m) => ({ value: m.id, label: m.name })),
+                ]}
+              />
+            </Form.Item>
+          ))}
         </Form>
       </Modal>
     </Card>

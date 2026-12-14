@@ -490,6 +490,7 @@ pub async fn gate(st: &AppState, req: GateRequest<'_>) -> Response {
                 overrides: Some(&overrides),
                 locked: is_locked(st, &user),
                 plan: Some(&plan),
+                sources: Some(&user.effective_source_overrides),
             },
         );
         let ch = access.channel;
@@ -504,7 +505,11 @@ pub async fn gate(st: &AppState, req: GateRequest<'_>) -> Response {
                 }
             })
             .unwrap_or_default(),
-            ch.map(|c| c.url.clone()).unwrap_or_default(),
+            access
+                .stream
+                .map(|s| s.url.to_owned())
+                .or_else(|| ch.map(|c| c.url.clone()))
+                .unwrap_or_default(),
             ch.is_some_and(|c| c.id == INFO_CHANNEL_ID),
             ch.is_some_and(|c| c.id == INFO_MEDIA_CHANNEL_ID),
         )

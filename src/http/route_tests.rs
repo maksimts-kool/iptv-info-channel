@@ -993,3 +993,318 @@ async fn diagnostics_live_view_register_and_way_out() {
     );
     db.drop().await;
 }
+
+#[tokio::test]
+async fn mirror_source_shares_edits_and_routes_plans_and_clients() {
+    let db = TestDb::new().await;
+    // Bind upstream first so its playlists can carry absolute URLs pointing back to it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_base = format!("http://{}", listener.local_addr().unwrap());
+    let up_full = format!(
+        "#EXTM3U url-tvg=\"http://provider/full-epg.xml\"\n\
+         #EXTINF:-1 tvg-id=\"ch1\" group-title=\"1. Federal\",Первый\n{up_base}/hls/full/ch1.m3u8\n\
+         #EXTINF:-1 tvg-id=\"ch2\" group-title=\"1. Federal\",Россия\n{up_base}/hls/full/ch2.m3u8\n\
+         #EXTINF:-1 tvg-id=\"ch3\" group-title=\"9. Sport\",Матч ТВ\n{up_base}/hls/full/ch3.m3u8\n"
+    );
+    let up_nosport = format!(
+        "#EXTM3U url-tvg=\"http://provider/nosport-epg.xml\"\n\
+         #EXTINF:-1 tvg-id=\"ch1\" group-title=\"2. Federal\",Первый\n{up_base}/hls/nosport/ch1.m3u8\n\
+         #EXTINF:-1 tvg-id=\"ch2\" group-title=\"2. Federal\",Россия\n{up_base}/hls/nosport/ch2.m3u8\n"
+    );
+    let up_est = format!("#EXTM3U\n#EXTINF:-1 group-title=\"Estonia\",ETV\n{up_base}/hls/est/etv.m3u8\n");
+    let provider = Router::new()
+        .route(
+            "/full.m3u",
+            get(move || {
+                let b = up_full.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/nosport.m3u",
+            get(move || {
+                let b = up_nosport.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/estonia.m3u",
+            get(move || {
+                let b = up_est.clone();
+                async move { b }
+            }),
+        )
+        .route(
+            "/hls/full/ch1.m3u8",
+            get(|| async { "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.000,\nfull_seg_001.ts\n" }),
+        )
+        .route(
+            "/hls/nosport/ch1.m3u8",
+            get(|| async {
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.000,\nnosport_seg_001.ts\n"
+            }),
+        )
+        .route(
+            "/hls/full/ch3.m3u8",
+            get(|| async { "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.000,\nsport_seg_001.ts\n" }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, provider.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+
+    let h = harness(&db).await;
+    h.patch("/admin/api/gateway", json!({"enabled": true})).await;
+
+    // 1. Add primary source (tvteam) + independent source (estonia).
+    let src_full = h
+        .post(
+            "/admin/api/catalog/sources",
+            json!({ "name": "tvteam", "url": format!("{up_base}/full.m3u") }),
+        )
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        h.post(&format!("/admin/api/catalog/sources/{src_full}/refresh"), json!({}))
+            .await
+            .status,
+        200
+    );
+
+    let src_est = h
+        .post(
+            "/admin/api/catalog/sources",
+            json!({ "name": "estonia", "url": format!("{up_base}/estonia.m3u") }),
+        )
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        h.post(&format!("/admin/api/catalog/sources/{src_est}/refresh"), json!({}))
+            .await
+            .status,
+        200
+    );
+
+    // 2. Curate tvteam: rename category, rename ch1, disable ch2.
+    let cat = h.get("/admin/api/catalog").await.json();
+    let cats = cat["categories"].as_array().unwrap();
+    let fed_id = cats.iter().find(|c| c["name"] == "1. Federal").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sport_id = cats.iter().find(|c| c["name"] == "9. Sport").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let est_id = cats.iter().find(|c| c["name"] == "Estonia").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        h.patch(
+            &format!("/admin/api/catalog/categories/{fed_id}"),
+            json!({ "name": "Федеральные" })
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        h.patch(
+            &format!("/admin/api/catalog/categories/{sport_id}"),
+            json!({ "name": "Спорт" })
+        )
+        .await
+        .status,
+        200
+    );
+
+    let ch_rows = h.get("/admin/api/catalog/channels?pageSize=50").await.json();
+    let rows = ch_rows["rows"].as_array().unwrap();
+    let ch1_id = rows.iter().find(|c| c["name"] == "Первый").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ch2_id = rows.iter().find(|c| c["name"] == "Россия").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sport_ch_id = rows.iter().find(|c| c["name"] == "Матч ТВ").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        h.patch(
+            &format!("/admin/api/catalog/channels/{ch1_id}"),
+            json!({ "name": "Первый HD" })
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        h.patch(
+            &format!("/admin/api/catalog/channels/{ch2_id}"),
+            json!({ "enabled": false })
+        )
+        .await
+        .status,
+        200
+    );
+
+    // 3. Add mirror source pointing to tvteam and refresh.
+    let src_nosport = h
+        .post(
+            "/admin/api/catalog/sources",
+            json!({ "name": "tvteam non sport", "url": format!("{up_base}/nosport.m3u"), "mirror_of": src_full }),
+        )
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        h.post(&format!("/admin/api/catalog/sources/{src_nosport}/refresh"), json!({}))
+            .await
+            .status,
+        200
+    );
+
+    // No duplicate categories or channels created!
+    let cat_after = h.get("/admin/api/catalog").await.json();
+    assert_eq!(cat_after["categories"].as_array().unwrap().len(), 4); // Информация + Федеральные + Спорт + Estonia
+    assert_eq!(cat_after["totals"]["channels"].as_u64(), Some(6)); // 2 builtins + 3 tvteam + 1 estonia
+    let mirror_src_view = cat_after["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == src_nosport)
+        .unwrap();
+    assert_eq!(mirror_src_view["matched_count"].as_u64(), Some(2));
+    assert_eq!(mirror_src_view["exclusive_count"].as_u64(), Some(0));
+
+    // Primary cannot be deleted while mirror exists.
+    assert_eq!(
+        h.delete(&format!("/admin/api/catalog/sources/{src_full}")).await.status,
+        409
+    );
+
+    // 4. Configure plans: Standard -> tvteam non sport, Pro -> tvteam (default).
+    assert_eq!(
+        h.patch(
+            "/admin/api/plans/standard",
+            json!({ "category_ids": [fed_id, sport_id, est_id], "source_overrides": { src_full.clone(): src_nosport.clone() } }),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        h.patch(
+            "/admin/api/plans/pro",
+            json!({ "category_ids": [fed_id, sport_id, est_id] })
+        )
+        .await
+        .status,
+        200
+    );
+
+    // Create 2 clients: Anna on Standard (non-sport mirror), Boris on Pro (full primary).
+    let anna = h
+        .post(
+            "/admin/api/users",
+            json!({ "username": "Anna", "plan_id": "standard", "expires_at": days_from_now(30) }),
+        )
+        .await
+        .json();
+    let boris = h
+        .post(
+            "/admin/api/users",
+            json!({ "username": "Boris", "plan_id": "pro", "expires_at": days_from_now(30) }),
+        )
+        .await
+        .json();
+    let anna_tok = anna["token"].as_str().unwrap();
+    let boris_tok = boris["token"].as_str().unwrap();
+
+    // Verify playlists: identical renamed names & categories; Anna has no Sport and gets nosport EPG.
+    let anna_m3u = h.playlist(anna_tok).await;
+    let boris_m3u = h.playlist(boris_tok).await;
+    assert!(anna_m3u.contains("group-title=\"Федеральные\",Первый HD"));
+    assert!(boris_m3u.contains("group-title=\"Федеральные\",Первый HD"));
+    assert!(!anna_m3u.contains("Россия") && !boris_m3u.contains("Россия"));
+    assert!(!anna_m3u.contains("Матч ТВ") && boris_m3u.contains("group-title=\"Спорт\",Матч ТВ"));
+    assert!(anna_m3u.contains("ETV") && boris_m3u.contains("ETV"));
+    assert!(anna_m3u.contains("nosport-epg.xml") && !anna_m3u.contains("full-epg.xml"));
+    assert!(boris_m3u.contains("full-epg.xml") && !boris_m3u.contains("nosport-epg.xml"));
+
+    // Verify gateway serves nosport upstream for Anna and full upstream for Boris on the SAME channel id!
+    let anna_master = h.get(&format!("/c/{anna_tok}/tv/{ch1_id}.m3u8")).await;
+    assert_eq!(anna_master.status, 200);
+    let anna_var = anna_master
+        .text
+        .lines()
+        .find(|l| l.starts_with("http"))
+        .unwrap()
+        .replace("https://iptv.example", "");
+    let anna_media = h.get(&anna_var).await;
+    assert_eq!(anna_media.status, 200);
+    assert!(anna_media.text.contains("nosport_seg_001.ts"));
+
+    let boris_master = h.get(&format!("/c/{boris_tok}/tv/{ch1_id}.m3u8")).await;
+    assert_eq!(boris_master.status, 200);
+    let boris_var = boris_master
+        .text
+        .lines()
+        .find(|l| l.starts_with("http"))
+        .unwrap()
+        .replace("https://iptv.example", "");
+    let boris_media = h.get(&boris_var).await;
+    assert_eq!(boris_media.status, 200);
+    assert!(boris_media.text.contains("full_seg_001.ts"));
+
+    // Anna is refused Sport at the gateway (302 to info loop), Boris gets it!
+    let anna_sport = h.get(&format!("/c/{anna_tok}/tv/{sport_ch_id}.m3u8")).await;
+    assert_eq!(anna_sport.status, 302);
+    let boris_sport = h.get(&format!("/c/{boris_tok}/tv/{sport_ch_id}.m3u8")).await;
+    assert_eq!(boris_sport.status, 200);
+
+    // Personal client override: pin Anna back to primary (tvteam) even though her plan uses mirror.
+    let anna_id = anna["id"].as_i64().unwrap();
+    assert_eq!(
+        h.patch(
+            &format!("/admin/api/users/{anna_id}"),
+            json!({ "source_overrides": { src_full.clone(): src_full.clone() } })
+        )
+        .await
+        .status,
+        200
+    );
+    let anna_m3u_after = h.playlist(anna_tok).await;
+    assert!(anna_m3u_after.contains("Матч ТВ"));
+
+    // Delete mirror cleans up plan/user overrides cleanly.
+    assert_eq!(
+        h.delete(&format!("/admin/api/catalog/sources/{src_nosport}"))
+            .await
+            .status,
+        200
+    );
+    let state = h.get("/admin/api/state").await.json();
+    let std_plan = state["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "standard")
+        .unwrap();
+    assert_eq!(std_plan["source_overrides"], json!({}));
+
+    db.drop().await;
+}

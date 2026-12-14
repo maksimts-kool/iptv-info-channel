@@ -49,15 +49,29 @@ export default function ClientDrawer({
   const screens = Grid.useBreakpoint();
   const live = useWatching();
   const plans = state?.plans || [];
+  const sources = state?.sources || [];
+  const sourceNameById = new Map(sources.map((s) => [s.id, s.name]));
+  const mirrorGroups = sources
+    .filter((s) => !s.mirror_of)
+    .map((primary) => ({
+      primary,
+      mirrors: sources.filter((m) => m.mirror_of === primary.id),
+    }))
+    .filter((g) => g.mirrors.length > 0);
   const plan = plans.find((p) => p.id === user?.plan_id) || null;
 
   const fill = () => {
+    const source_overrides = {};
+    for (const { primary } of mirrorGroups) {
+      source_overrides[primary.id] = user.source_overrides?.[primary.id] || '';
+    }
     form.setFieldsValue({
       username: user.username,
       plan_id: user.plan_id,
       expires_at: user.expires_at || '',
       active: !!user.active,
       max_devices: user.max_devices ?? null,
+      source_overrides,
     });
     setDirty(false);
   };
@@ -88,6 +102,7 @@ export default function ClientDrawer({
         active: v.active,
         // Empty = follow the plan.
         max_devices: v.max_devices ?? null,
+        ...(mirrorGroups.length ? { source_overrides: v.source_overrides || {} } : {}),
       }),
       { success: 'Сохранено' },
     );
@@ -152,6 +167,26 @@ export default function ClientDrawer({
             style={{ width: 200 }}
           />
         </Form.Item>
+        {mirrorGroups.map(({ primary, mirrors }) => {
+          const planChoice = plan?.source_overrides?.[primary.id];
+          const planLabel = planChoice ? (sourceNameById.get(planChoice) || planChoice) : primary.name;
+          return (
+            <Form.Item
+              key={primary.id}
+              name={['source_overrides', primary.id]}
+              label={`Источник потоков для «${primary.name}»`}
+              tooltip="Оставьте «По тарифу», чтобы клиент использовал источник своего тарифа, или выберите конкретный вариант лично для него."
+            >
+              <Select
+                options={[
+                  { value: '', label: `По тарифу (${planLabel})` },
+                  { value: primary.id, label: `${primary.name} (основной)` },
+                  ...mirrors.map((m) => ({ value: m.id, label: m.name })),
+                ]}
+              />
+            </Form.Item>
+          );
+        })}
         <Form.Item name="active" label="Активен" valuePropName="checked" style={{ marginBottom: 0 }}>
           <Switch />
         </Form.Item>

@@ -19,7 +19,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::m3u::{Attrs, parse_m3u};
 use super::model::{
     CatalogData, Category, Channel, Counts, INFO_MEDIA_CHANNEL_ID, MergeStats, Source, UserOverrides, channel_counts,
-    ensure_builtins, merge_source_channels, normalize_name, source_due_at, source_is_due,
+    channel_counts_for, ensure_builtins, merge_source_channels, normalize_name, source_due_at, source_is_due,
 };
 use crate::core::fetch::fetch_bounded;
 use crate::core::util::{locale_cmp, make_token, now_ms, now_stamp};
@@ -64,6 +64,7 @@ pub struct SourcePatch {
     pub enabled: Option<bool>,
     pub auto_refresh: Option<bool>,
     pub interval_hours: Option<f64>,
+    pub mirror_of: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -175,6 +176,37 @@ impl Catalog {
         source_due_at(source, self.settings.default_interval_hours)
     }
 
+    pub fn has_mirrors(&self, id: &str) -> bool {
+        self.read().sources.iter().any(|s| s.mirror_of.as_deref() == Some(id))
+    }
+
+    /// `(matched_live, exclusive_live)` for a mirror source.
+    pub fn mirror_counts(&self, source_id: &str) -> (usize, usize) {
+        let data = self.read();
+        let matched = data
+            .streams
+            .iter()
+            .filter(|s| s.source_id == source_id && !s.missing)
+            .count();
+        let exclusive = data
+            .channels
+            .iter()
+            .filter(|c| c.source_id.as_deref() == Some(source_id) && !c.missing)
+            .count();
+        (matched, exclusive)
+    }
+
+    /// Map of `channel_id -> mirror source ids` that currently carry a live
+    /// stream for that primary channel.
+    pub fn channel_mirrors(&self) -> HashMap<String, Vec<String>> {
+        let data = self.read();
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for s in data.streams.iter().filter(|s| !s.missing) {
+            out.entry(s.channel_id.clone()).or_default().push(s.source_id.clone());
+        }
+        out
+    }
+
     pub async fn create_source(
         &self,
         name: &str,
@@ -182,6 +214,7 @@ impl Catalog {
         enabled: bool,
         auto_refresh: bool,
         interval_hours: Option<f64>,
+        mirror_of: Option<String>,
     ) -> anyhow::Result<Source> {
         let mut name = normalize_name(name);
         if name.is_empty() {
@@ -204,6 +237,7 @@ impl Catalog {
             last_error: None,
             last_count: 0,
             created_at: Some(now_stamp()),
+            mirror_of,
         };
         self.write(|d| d.sources.push(source.clone())).await?;
         Ok(source)
@@ -211,39 +245,65 @@ impl Catalog {
 
     pub async fn update_source(&self, id: &str, patch: SourcePatch) -> anyhow::Result<Option<Source>> {
         self.write(|d| {
-            let s = d.sources.iter_mut().find(|s| s.id == id)?;
+            let pos = d.sources.iter().position(|s| s.id == id)?;
+            let mirror_changed = patch
+                .mirror_of
+                .as_ref()
+                .is_some_and(|next| *next != d.sources[pos].mirror_of);
             if let Some(name) = patch.name.map(|n| normalize_name(&n)).filter(|n| !n.is_empty()) {
-                s.name = name;
+                d.sources[pos].name = name;
             }
             if let Some(url) = patch.url {
-                url.trim().clone_into(&mut s.url);
+                url.trim().clone_into(&mut d.sources[pos].url);
             }
             if let Some(v) = patch.enabled {
-                s.enabled = v;
+                d.sources[pos].enabled = v;
             }
             if let Some(v) = patch.auto_refresh {
-                s.auto_refresh = v;
+                d.sources[pos].auto_refresh = v;
             }
             if let Some(h) = patch.interval_hours.filter(|h| *h > 0.0) {
-                s.interval_hours = Some(h);
+                d.sources[pos].interval_hours = Some(h);
             }
-            Some(s.clone())
+            if let Some(next_mirror) = patch.mirror_of {
+                d.sources[pos].mirror_of = next_mirror;
+            }
+            if mirror_changed {
+                d.sources[pos].last_count = 0;
+                d.sources[pos].last_sync_at = None;
+                d.sources[pos].last_sync_ms = None;
+                d.sources[pos].last_error = None;
+                d.streams.retain(|st| st.source_id != id);
+                d.channels.retain(|c| c.source_id.as_deref() != Some(id));
+                let live_ch: HashSet<&str> = d.channels.iter().map(|c| c.id.as_str()).collect();
+                d.streams.retain(|st| live_ch.contains(st.channel_id.as_str()));
+                let used: HashSet<String> = d.channels.iter().map(|c| c.category_id.clone()).collect();
+                d.categories.retain(|c| c.builtin || c.custom || used.contains(&c.id));
+            }
+            Some(d.sources[pos].clone())
         })
         .await
     }
 
-    /// Removing a source drops the channels it imported, and any non-builtin
-    /// category left empty (categories are shared between sources).
+    /// Removing a source drops the channels and mirror streams it imported, and
+    /// any non-builtin category left empty (categories are shared between
+    /// sources). Refuses if other sources still mirror this one.
     pub async fn remove_source(&self, id: &str) -> anyhow::Result<bool> {
         self.write(|d| {
+            if d.sources.iter().any(|s| s.mirror_of.as_deref() == Some(id)) {
+                return false;
+            }
             let before = d.sources.len();
             d.sources.retain(|s| s.id != id);
             if d.sources.len() == before {
                 return false;
             }
+            d.streams.retain(|st| st.source_id != id);
             d.channels.retain(|c| c.source_id.as_deref() != Some(id));
+            let live_ch: HashSet<&str> = d.channels.iter().map(|c| c.id.as_str()).collect();
+            d.streams.retain(|st| live_ch.contains(st.channel_id.as_str()));
             let used: HashSet<String> = d.channels.iter().map(|c| c.category_id.clone()).collect();
-            d.categories.retain(|c| c.builtin || used.contains(&c.id));
+            d.categories.retain(|c| c.builtin || c.custom || used.contains(&c.id));
             true
         })
         .await
@@ -389,6 +449,10 @@ impl Catalog {
         channel_counts(&self.read())
     }
 
+    pub fn category_counts_for(&self, sources: Option<&HashMap<String, String>>) -> HashMap<String, Counts> {
+        channel_counts_for(&self.read(), sources)
+    }
+
     pub async fn create_category(&self, name: &str, enabled: bool) -> anyhow::Result<Category> {
         self.write(|d| {
             let mut name = normalize_name(name);
@@ -453,6 +517,8 @@ impl Catalog {
             }
             d.categories.retain(|c| c.id != id);
             d.channels.retain(|c| c.category_id != id);
+            let live_ch: HashSet<&str> = d.channels.iter().map(|c| c.id.as_str()).collect();
+            d.streams.retain(|st| live_ch.contains(st.channel_id.as_str()));
             for entry in d.overrides.values_mut() {
                 entry.categories.remove(id);
             }
@@ -467,6 +533,20 @@ impl Catalog {
     pub fn query_channels(&self, q: &ChannelQuery) -> (usize, Vec<Channel>) {
         let data = self.read();
         let needle = normalize_name(&q.q).to_lowercase();
+        let is_mirror_filter = !q.source_id.is_empty()
+            && data
+                .sources
+                .iter()
+                .any(|s| s.id == q.source_id && s.mirror_of.is_some());
+        let mirror_streams: HashMap<&str, bool> = if is_mirror_filter {
+            data.streams
+                .iter()
+                .filter(|s| s.source_id == q.source_id)
+                .map(|s| (s.channel_id.as_str(), s.missing))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut filtered: Vec<&Channel> = data
             .channels
             .iter()
@@ -474,14 +554,19 @@ impl Catalog {
                 if !q.category_id.is_empty() && ch.category_id != q.category_id {
                     return false;
                 }
-                if !q.source_id.is_empty() && ch.source_id.as_deref() != Some(q.source_id.as_str()) {
-                    return false;
-                }
+                let effective_missing =
+                    if q.source_id.is_empty() || ch.source_id.as_deref() == Some(q.source_id.as_str()) {
+                        ch.missing
+                    } else if let Some(&stream_missing) = mirror_streams.get(ch.id.as_str()) {
+                        stream_missing
+                    } else {
+                        return false;
+                    };
                 let status_ok = match q.status.as_str() {
-                    "enabled" => ch.enabled && !ch.missing,
-                    "disabled" => !ch.enabled && !ch.missing,
-                    "missing" => ch.missing,
-                    _ => !ch.missing,
+                    "enabled" => ch.enabled && !effective_missing,
+                    "disabled" => !ch.enabled && !effective_missing,
+                    "missing" => effective_missing,
+                    _ => !effective_missing,
                 };
                 status_ok
                     && (needle.is_empty()
@@ -587,6 +672,7 @@ impl Catalog {
                 return false;
             }
             d.channels.retain(|c| c.id != id);
+            d.streams.retain(|st| st.channel_id != id);
             true
         })
         .await
@@ -678,7 +764,7 @@ pub(crate) mod sql {
     use sqlx::{PgPool, Postgres, Row, Transaction};
 
     use super::super::m3u::Attrs;
-    use super::super::model::{CatalogData, Category, Channel, Source};
+    use super::super::model::{CatalogData, Category, Channel, ChannelStream, Source};
 
     /// Channels per UNNEST batch.
     const CHUNK: usize = 5000;
@@ -688,7 +774,7 @@ pub(crate) mod sql {
         let src_sql = "SELECT id, name, url, enabled, auto_refresh, interval_hours, epg_url, \
             to_char(last_sync_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_sync_at, \
             (extract(epoch FROM last_sync_at) * 1000)::bigint AS last_sync_ms, last_error, last_count, \
-            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at FROM sources ORDER BY created_at, id";
+            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, mirror_of FROM sources ORDER BY created_at, id";
         for r in sqlx::query(src_sql).fetch_all(pool).await? {
             d.sources.push(Source {
                 id: r.try_get("id")?,
@@ -703,6 +789,7 @@ pub(crate) mod sql {
                 last_error: r.try_get("last_error")?,
                 last_count: usize::try_from(r.try_get::<i64, _>("last_count")?).unwrap_or(0),
                 created_at: r.try_get("created_at")?,
+                mirror_of: r.try_get("mirror_of")?,
             });
         }
         for r in sqlx::query(
@@ -743,6 +830,22 @@ pub(crate) mod sql {
                 missing: r.try_get("missing")?,
                 sort: r.try_get("sort")?,
                 added_at: r.try_get("added_at")?,
+            });
+        }
+        for r in sqlx::query(
+            "SELECT source_id, channel_id, url, attrs, extras, missing, sort FROM channel_streams ORDER BY source_id, sort, channel_id",
+        )
+        .fetch_all(pool)
+        .await?
+        {
+            d.streams.push(ChannelStream {
+                source_id: r.try_get("source_id")?,
+                channel_id: r.try_get("channel_id")?,
+                url: r.try_get("url")?,
+                attrs: serde_json::from_value::<Attrs>(r.try_get("attrs")?).unwrap_or_default(),
+                extras: serde_json::from_value(r.try_get("extras")?).unwrap_or_default(),
+                missing: r.try_get("missing")?,
+                sort: r.try_get("sort")?,
             });
         }
         for r in sqlx::query("SELECT user_id, kind, target_id, value FROM user_overrides")
@@ -801,18 +904,43 @@ pub(crate) mod sql {
         old: &CatalogData,
         new: &CatalogData,
     ) -> sqlx::Result<()> {
-        let (sources, gone_sources) = diff(&old.sources, &new.sources, |s| &s.id);
+        let (mut sources, gone_sources) = diff(&old.sources, &new.sources, |s| &s.id);
+        // Primary sources first so mirror_of FK targets always exist.
+        sources.sort_by_key(|s| s.mirror_of.is_some());
         let (categories, gone_categories) = diff(&old.categories, &new.categories, |c| &c.id);
         let (channels, gone_channels) = diff(&old.channels, &new.channels, |c| &c.id);
 
-        // Parents first, so channels always find their source and category.
+        let old_streams: HashMap<(&str, &str), &ChannelStream> = old
+            .streams
+            .iter()
+            .map(|s| ((s.source_id.as_str(), s.channel_id.as_str()), s))
+            .collect();
+        let new_stream_keys: HashSet<(&str, &str)> = new
+            .streams
+            .iter()
+            .map(|s| (s.source_id.as_str(), s.channel_id.as_str()))
+            .collect();
+        let changed_streams: Vec<&ChannelStream> = new
+            .streams
+            .iter()
+            .filter(|s| old_streams.get(&(s.source_id.as_str(), s.channel_id.as_str())) != Some(s))
+            .collect();
+        let gone_streams: Vec<(&str, &str)> = old
+            .streams
+            .iter()
+            .map(|s| (s.source_id.as_str(), s.channel_id.as_str()))
+            .filter(|k| !new_stream_keys.contains(k))
+            .collect();
+
+        // Parents first, so channels and streams always find their source and category.
         for s in sources {
             sqlx::query(
-                "INSERT INTO sources (id, name, url, enabled, auto_refresh, interval_hours, epg_url, last_sync_at, last_error, last_count, created_at)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::double precision / 1000),$9,$10,COALESCE(NULLIF($11,'')::timestamptz, now()))
+                "INSERT INTO sources (id, name, url, enabled, auto_refresh, interval_hours, epg_url, last_sync_at, last_error, last_count, created_at, mirror_of)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::double precision / 1000),$9,$10,COALESCE(NULLIF($11,'')::timestamptz, now()),$12)
                  ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, url=EXCLUDED.url, enabled=EXCLUDED.enabled,
                    auto_refresh=EXCLUDED.auto_refresh, interval_hours=EXCLUDED.interval_hours, epg_url=EXCLUDED.epg_url,
-                   last_sync_at=EXCLUDED.last_sync_at, last_error=EXCLUDED.last_error, last_count=EXCLUDED.last_count",
+                   last_sync_at=EXCLUDED.last_sync_at, last_error=EXCLUDED.last_error, last_count=EXCLUDED.last_count,
+                   mirror_of=EXCLUDED.mirror_of",
             )
             .bind(&s.id)
             .bind(&s.name)
@@ -825,6 +953,7 @@ pub(crate) mod sql {
             .bind(&s.last_error)
             .bind(s.last_count as i64)
             .bind(s.created_at.as_deref().unwrap_or(""))
+            .bind(&s.mirror_of)
             .execute(&mut **tx)
             .await?;
         }
@@ -848,6 +977,24 @@ pub(crate) mod sql {
         for chunk in channels.chunks(CHUNK) {
             upsert_channels(tx, chunk).await?;
         }
+        for chunk in changed_streams.chunks(CHUNK) {
+            upsert_streams(tx, chunk).await?;
+        }
+        if !gone_streams.is_empty() {
+            for chunk in gone_streams.chunks(CHUNK) {
+                let sids: Vec<String> = chunk.iter().map(|(s, _)| (*s).to_owned()).collect();
+                let cids: Vec<String> = chunk.iter().map(|(_, c)| (*c).to_owned()).collect();
+                sqlx::query(
+                    "DELETE FROM channel_streams cs
+                     USING UNNEST($1::text[], $2::text[]) AS t(source_id, channel_id)
+                     WHERE cs.source_id = t.source_id AND cs.channel_id = t.channel_id",
+                )
+                .bind(&sids)
+                .bind(&cids)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
         if !gone_channels.is_empty() {
             sqlx::query("DELETE FROM channels WHERE id = ANY($1)")
                 .bind(&gone_channels)
@@ -861,10 +1008,28 @@ pub(crate) mod sql {
                 .await?;
         }
         if !gone_sources.is_empty() {
-            sqlx::query("DELETE FROM sources WHERE id = ANY($1)")
-                .bind(&gone_sources)
-                .execute(&mut **tx)
-                .await?;
+            // Mirrors before primaries so ON DELETE RESTRICT is satisfied when both go.
+            let was_mirror: HashSet<&str> = old
+                .sources
+                .iter()
+                .filter(|s| s.mirror_of.is_some())
+                .map(|s| s.id.as_str())
+                .collect();
+            let (mirrors, primaries): (Vec<String>, Vec<String>) = gone_sources
+                .into_iter()
+                .partition(|id| was_mirror.contains(id.as_str()));
+            if !mirrors.is_empty() {
+                sqlx::query("DELETE FROM sources WHERE id = ANY($1)")
+                    .bind(&mirrors)
+                    .execute(&mut **tx)
+                    .await?;
+            }
+            if !primaries.is_empty() {
+                sqlx::query("DELETE FROM sources WHERE id = ANY($1)")
+                    .bind(&primaries)
+                    .execute(&mut **tx)
+                    .await?;
+            }
         }
 
         let (before, after) = (pins(old), pins(new));
@@ -931,6 +1096,30 @@ pub(crate) mod sql {
         .bind(flag(|c| c.missing))
         .bind(rows.iter().map(|c| c.sort).collect::<Vec<i64>>())
         .bind(rows.iter().map(|c| c.added_at.clone().unwrap_or_default()).collect::<Vec<String>>())
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_streams(tx: &mut Transaction<'_, Postgres>, rows: &[&ChannelStream]) -> sqlx::Result<()> {
+        let col = |f: fn(&ChannelStream) -> String| rows.iter().map(|s| f(s)).collect::<Vec<String>>();
+        sqlx::query(
+            "INSERT INTO channel_streams (source_id, channel_id, url, attrs, extras, missing, sort)
+             SELECT source_id, channel_id, url, attrs::jsonb, extras::jsonb, missing, sort
+             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bool[], $7::int8[])
+               AS t(source_id, channel_id, url, attrs, extras, missing, sort)
+             ON CONFLICT (source_id, channel_id) DO UPDATE SET url=EXCLUDED.url, attrs=EXCLUDED.attrs,
+               extras=EXCLUDED.extras, missing=EXCLUDED.missing, sort=EXCLUDED.sort",
+        )
+        .bind(col(|s| s.source_id.clone()))
+        .bind(col(|s| s.channel_id.clone()))
+        .bind(col(|s| s.url.clone()))
+        .bind(col(|s| {
+            serde_json::to_string(&s.attrs).unwrap_or_else(|_| "{}".to_owned())
+        }))
+        .bind(col(|s| Value::from(s.extras.clone()).to_string()))
+        .bind(rows.iter().map(|s| s.missing).collect::<Vec<bool>>())
+        .bind(rows.iter().map(|s| s.sort).collect::<Vec<i64>>())
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -1060,7 +1249,7 @@ mod tests {
         let t = TestDb::new().await;
         let cat = open(&t.pool).await;
         let src = cat
-            .create_source("P", &format!("http://{addr}/list.m3u"), true, true, None)
+            .create_source("P", &format!("http://{addr}/list.m3u"), true, true, None, None)
             .await
             .unwrap();
         let out = cat.refresh_source(&src.id).await.unwrap();

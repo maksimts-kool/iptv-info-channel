@@ -96,6 +96,7 @@ pub struct UserPatch {
     pub active: Option<bool>,
     /// `Some(None)` clears the personal device cap.
     pub max_devices: Option<Option<i64>>,
+    pub source_overrides: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,6 +108,7 @@ pub struct PlanPatch {
     pub sort: Option<f64>,
     pub max_devices: Option<i64>,
     pub category_ids: Option<Vec<String>>,
+    pub source_overrides: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +119,7 @@ pub struct NewPlan {
     pub billing_period: String,
     pub category_ids: Vec<String>,
     pub max_devices: i64,
+    pub source_overrides: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -170,6 +173,7 @@ fn default_plans() -> Vec<Plan> {
         sort,
         category_ids: Vec::new(),
         max_devices: 0,
+        source_overrides: HashMap::new(),
         extra: Map::new(),
     };
     vec![plan("standard", "Стандарт", 499, 1.0), plan("pro", "Про", 699, 2.0)]
@@ -203,13 +207,23 @@ fn json_obj(v: Value) -> Map<String, Value> {
     }
 }
 
+fn json_str_map(v: Value) -> HashMap<String, String> {
+    match v {
+        Value::Object(m) => m
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+            .collect(),
+        _ => HashMap::new(),
+    }
+}
+
 async fn load(pool: &PgPool) -> anyhow::Result<Db> {
     let mut db = Db::default();
     for row in sqlx::query("SELECT key, value FROM settings").fetch_all(pool).await? {
         db.settings.insert(row.try_get("key")?, row.try_get("value")?);
     }
     for r in sqlx::query(
-        "SELECT id, name, price_cents, currency, billing_period, sort, category_ids, max_devices, extra FROM plans",
+        "SELECT id, name, price_cents, currency, billing_period, sort, category_ids, max_devices, source_overrides, extra FROM plans",
     )
     .fetch_all(pool)
     .await?
@@ -223,11 +237,12 @@ async fn load(pool: &PgPool) -> anyhow::Result<Db> {
             sort: r.try_get("sort")?,
             category_ids: r.try_get("category_ids")?,
             max_devices: r.try_get("max_devices")?,
+            source_overrides: json_str_map(r.try_get("source_overrides")?),
             extra: json_obj(r.try_get("extra")?),
         });
     }
     let users_sql = concat!(
-        "SELECT id, username, token, notify_token, plan_id, expires_at::text AS expires_at, active, max_devices, ",
+        "SELECT id, username, token, notify_token, plan_id, expires_at::text AS expires_at, active, max_devices, source_overrides, ",
         stamp!("created_at"),
         " AS created_at, ",
         stamp!("updated_at"),
@@ -243,6 +258,7 @@ async fn load(pool: &PgPool) -> anyhow::Result<Db> {
             expires_at: r.try_get("expires_at")?,
             active: r.try_get("active")?,
             max_devices: r.try_get("max_devices")?,
+            source_overrides: json_str_map(r.try_get("source_overrides")?),
             created_at: r.try_get("created_at")?,
             updated_at: r.try_get("updated_at")?,
             extra: json_obj(r.try_get("extra")?),
@@ -368,11 +384,11 @@ pub(crate) async fn persist(tx: &mut Transaction<'_, Postgres>, change: &Change)
         }
         Change::Plan(p) => {
             sqlx::query(
-                "INSERT INTO plans (id, name, price_cents, currency, billing_period, sort, category_ids, max_devices, extra)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                "INSERT INTO plans (id, name, price_cents, currency, billing_period, sort, category_ids, max_devices, source_overrides, extra)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
                  ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, price_cents=EXCLUDED.price_cents, currency=EXCLUDED.currency,
                    billing_period=EXCLUDED.billing_period, sort=EXCLUDED.sort, category_ids=EXCLUDED.category_ids,
-                   max_devices=EXCLUDED.max_devices, extra=EXCLUDED.extra",
+                   max_devices=EXCLUDED.max_devices, source_overrides=EXCLUDED.source_overrides, extra=EXCLUDED.extra",
             )
             .bind(&p.id)
             .bind(&p.name)
@@ -382,6 +398,7 @@ pub(crate) async fn persist(tx: &mut Transaction<'_, Postgres>, change: &Change)
             .bind(p.sort)
             .bind(&p.category_ids)
             .bind(p.max_devices)
+            .bind(json!(&p.source_overrides))
             .bind(Value::Object(p.extra.clone()))
             .execute(&mut **tx)
             .await?;
@@ -394,11 +411,11 @@ pub(crate) async fn persist(tx: &mut Transaction<'_, Postgres>, change: &Change)
         }
         Change::User(u) => {
             sqlx::query(
-                "INSERT INTO users (id, username, token, notify_token, plan_id, expires_at, active, max_devices, created_at, updated_at, extra)
-                 VALUES ($1,$2,$3,$4,$5,$6::date,$7,$8,COALESCE(NULLIF($9,'')::timestamptz, now()),COALESCE(NULLIF($10,'')::timestamptz, now()),$11)
+                "INSERT INTO users (id, username, token, notify_token, plan_id, expires_at, active, max_devices, source_overrides, created_at, updated_at, extra)
+                 VALUES ($1,$2,$3,$4,$5,$6::date,$7,$8,$9,COALESCE(NULLIF($10,'')::timestamptz, now()),COALESCE(NULLIF($11,'')::timestamptz, now()),$12)
                  ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, token=EXCLUDED.token, notify_token=EXCLUDED.notify_token,
                    plan_id=EXCLUDED.plan_id, expires_at=EXCLUDED.expires_at, active=EXCLUDED.active, max_devices=EXCLUDED.max_devices,
-                   updated_at=EXCLUDED.updated_at, extra=EXCLUDED.extra",
+                   source_overrides=EXCLUDED.source_overrides, updated_at=EXCLUDED.updated_at, extra=EXCLUDED.extra",
             )
             .bind(u.id)
             .bind(&u.username)
@@ -408,6 +425,7 @@ pub(crate) async fn persist(tx: &mut Transaction<'_, Postgres>, change: &Change)
             .bind(u.expires_at.as_deref().and_then(opt_str))
             .bind(u.active)
             .bind(u.max_devices)
+            .bind(json!(&u.source_overrides))
             .bind(&u.created_at)
             .bind(&u.updated_at)
             .bind(Value::Object(u.extra.clone()))
@@ -686,6 +704,7 @@ impl Store {
                 billing_period: new.billing_period,
                 category_ids: clean_category_ids(&new.category_ids),
                 max_devices: new.max_devices,
+                source_overrides: new.source_overrides,
                 sort: db.plans.iter().map(|p| p.sort).fold(0.0, f64::max) + 1.0,
                 extra: Map::new(),
             };
@@ -720,6 +739,9 @@ impl Store {
             if let Some(v) = patch.category_ids {
                 plan.category_ids = clean_category_ids(&v);
             }
+            if let Some(v) = patch.source_overrides {
+                plan.source_overrides = v;
+            }
             (Some(plan.clone()), vec![Change::Plan(plan)])
         })
         .await
@@ -753,6 +775,30 @@ impl Store {
                     Change::Plan(p)
                 })
                 .collect();
+            (changes.len(), changes)
+        })
+        .await
+    }
+
+    /// Drop references to a deleted or re-linked source from every plan and user.
+    pub async fn remove_source_overrides(&self, source_id: &str) -> anyhow::Result<usize> {
+        self.write(|db| {
+            let mut changes = Vec::new();
+            for p in &db.plans {
+                if p.source_overrides.iter().any(|(k, v)| k == source_id || v == source_id) {
+                    let mut next = p.clone();
+                    next.source_overrides.retain(|k, v| k != source_id && v != source_id);
+                    changes.push(Change::Plan(next));
+                }
+            }
+            for u in &db.users {
+                if u.source_overrides.iter().any(|(k, v)| k == source_id || v == source_id) {
+                    let mut next = u.clone();
+                    next.source_overrides.retain(|k, v| k != source_id && v != source_id);
+                    next.updated_at = now_stamp();
+                    changes.push(Change::User(next));
+                }
+            }
             (changes.len(), changes)
         })
         .await
@@ -818,6 +864,7 @@ impl Store {
                 expires_at,
                 active,
                 max_devices: None,
+                source_overrides: HashMap::new(),
                 created_at: now_stamp(),
                 updated_at: now_stamp(),
                 extra: Map::new(),
@@ -853,6 +900,9 @@ impl Store {
                 }
                 if let Some(v) = patch.max_devices {
                     user.max_devices = v;
+                }
+                if let Some(v) = patch.source_overrides {
+                    user.source_overrides = v;
                 }
             })
         })

@@ -290,6 +290,7 @@ pub(crate) mod tests {
             expires_at: expires.map(Into::into),
             active,
             max_devices: None,
+            source_overrides: std::collections::HashMap::new(),
             created_at: String::new(),
             updated_at: String::new(),
             extra: Map::new(),
@@ -303,6 +304,7 @@ pub(crate) mod tests {
             sort: 1.0,
             category_ids: vec![],
             max_devices: 0,
+            source_overrides: std::collections::HashMap::new(),
             extra: Map::new(),
         };
         DecoratedUser::decorate(u, with_plan.then_some(&plan))

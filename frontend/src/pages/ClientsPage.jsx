@@ -49,6 +49,11 @@ export default function ClientsPage(shared) {
   const phone = screens.md === false;
   const users = state?.users || [];
   const plans = state?.plans || [];
+  const sources = state?.sources || [];
+  const sourceNameById = useMemo(
+    () => new Map(sources.map((s) => [s.id, s.name])),
+    [sources],
+  );
   const subByUser = useMemo(
     () => new Map((state?.subscribers || []).map((s) => [s.user_id, s])),
     [state?.subscribers],
@@ -212,11 +217,17 @@ export default function ClientsPage(shared) {
         }
         const plan = plans.find((p) => p.id === u.plan_id);
         const count = plan?.category_ids?.length ?? 0;
+        const mirrorTags = Object.entries(u.effective_source_overrides || {})
+          .filter(([primaryId, activeId]) => activeId && activeId !== primaryId)
+          .map(([, activeId]) => sourceNameById.get(activeId) || activeId);
         return (
           <Space direction="vertical" size={2}>
             {count
               ? <Typography.Text type="secondary">{`по тарифу: ${count} кат.`}</Typography.Text>
               : <Tag color="orange">в тарифе нет категорий</Tag>}
+            {mirrorTags.map((name) => (
+              <Tag key={name} color="geekblue">{name}</Tag>
+            ))}
             {u.personal_overrides
               ? <Tag color="purple">{`исключений: ${u.personal_overrides}`}</Tag>
               : null}

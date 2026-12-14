@@ -7,7 +7,7 @@ use crate::epg::epg::epg_channel_id;
 use crate::epg::foss::normalize_foss_provider_id;
 use crate::playlist::hls::is_hls_url;
 use crate::playlist::m3u::{Attrs, OutItem, build_m3u};
-use crate::playlist::model::{Channel, Entry, INFO_CHANNEL_ID, INFO_MEDIA_CHANNEL_ID, INFO_MEDIA_DEFAULT_NAME};
+use crate::playlist::model::{Entry, INFO_CHANNEL_ID, INFO_MEDIA_CHANNEL_ID, INFO_MEDIA_DEFAULT_NAME};
 
 /// Everything the builder reads from the config.
 #[derive(Debug, Clone)]
@@ -58,16 +58,23 @@ pub fn notice_stream_url(base: &str) -> String {
 /// HLS is gated (a raw TS stream would need a cross-protocol redirect Android
 /// players refuse). The `.m3u8` ending is load-bearing: ExoPlayer picks its
 /// media source from the URL extension.
-pub fn channel_stream_url(token: &str, channel: &Channel, cfg: &PlaylistCfg<'_>, device_tag: &str) -> String {
-    if !cfg.gateway_enabled || channel.builtin || channel.url.is_empty() || !is_hls_url(&channel.url) {
-        return channel.url.clone();
+pub fn channel_stream_url(
+    token: &str,
+    channel_id: &str,
+    builtin: bool,
+    stream_url: &str,
+    cfg: &PlaylistCfg<'_>,
+    device_tag: &str,
+) -> String {
+    if !cfg.gateway_enabled || builtin || stream_url.is_empty() || !is_hls_url(stream_url) {
+        return stream_url.to_owned();
     }
     let tag = if device_tag.is_empty() {
         String::new()
     } else {
         format!("{}/", enc(device_tag))
     };
-    format!("{}/c/{}/{tag}{}.m3u8", cfg.base_url, enc(token), enc(&channel.id))
+    format!("{}/c/{}/{tag}{}.m3u8", cfg.base_url, enc(token), enc(channel_id))
 }
 
 /// Render the resolved entries as the customer's playlist.
@@ -107,7 +114,7 @@ pub fn build_user_playlist(
         .map(|e| match e.channel.id.as_str() {
             INFO_CHANNEL_ID => info_url.clone(),
             INFO_MEDIA_CHANNEL_ID => media_url.clone(),
-            _ => channel_stream_url(token, e.channel, cfg, device_tag),
+            _ => channel_stream_url(token, &e.channel.id, e.channel.builtin, e.stream.url, cfg, device_tag),
         })
         .collect();
     let names: Vec<String> = entries
@@ -157,14 +164,14 @@ pub fn build_user_playlist(
                     }
                 }
                 _ => {
-                    attrs.clone_from(&e.channel.attrs);
+                    attrs.clone_from(e.stream.attrs);
                     attrs.insert("group-title".into(), group);
                     OutItem {
                         name,
                         url,
                         duration: None,
                         attrs,
-                        extras: &e.channel.extras,
+                        extras: e.stream.extras,
                     }
                 }
             }
@@ -194,7 +201,7 @@ pub fn playlist_disposition(username: &str) -> String {
 mod tests {
     use super::*;
     use crate::epg::foss::foss_id_hash;
-    use crate::playlist::model::{Category, INFO_CATEGORY_ID};
+    use crate::playlist::model::{Category, Channel, INFO_CATEGORY_ID, ResolvedStream};
 
     fn cfg(foss: bool, gateway: bool) -> PlaylistCfg<'static> {
         PlaylistCfg {
@@ -249,10 +256,22 @@ mod tests {
         let mut entries = vec![Entry {
             channel: &info,
             category: &info_cat,
+            stream: ResolvedStream {
+                source_id: None,
+                url: &info.url,
+                attrs: &info.attrs,
+                extras: &info.extras,
+            },
         }];
         entries.extend(extra.iter().map(|(ch, ca)| Entry {
             channel: ch,
             category: ca,
+            stream: ResolvedStream {
+                source_id: ch.source_id.as_deref(),
+                url: &ch.url,
+                attrs: &ch.attrs,
+                extras: &ch.extras,
+            },
         }));
         build_user_playlist("abc123", "ivan", brand, c, &entries, epg, "")
     }

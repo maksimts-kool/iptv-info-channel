@@ -148,7 +148,10 @@ export default function ClientAccessTab({ user, api, message, onAuthError, reloa
       key: 'name',
       render: (_, ch) => (
         <Space direction="vertical" size={0}>
-          <strong>{ch.name}</strong>
+          <Space size={6} wrap>
+            <strong>{ch.name}</strong>
+            {ch.in_source === false ? <Tag>нет в источнике</Tag> : null}
+          </Space>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {data.categories.find((c) => c.id === ch.category_id)?.name || ''}
           </Typography.Text>

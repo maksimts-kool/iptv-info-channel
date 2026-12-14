@@ -2,7 +2,7 @@
 //! what the Node version wrote, so an existing data directory loads as-is;
 //! fields this version does not know are carried through untouched (`extra`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -51,6 +51,9 @@ pub struct Plan {
     /// Simultaneous-device cap; 0 = no limit.
     #[serde(default)]
     pub max_devices: i64,
+    /// Per-primary-source variant choice: `primary_source_id -> mirror_source_id`.
+    #[serde(default)]
+    pub source_overrides: HashMap<String, String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -75,6 +78,9 @@ pub struct User {
     /// Personal device cap; `None` = follow the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_devices: Option<i64>,
+    /// Personal per-primary-source override; absent key = follow the plan.
+    #[serde(default)]
+    pub source_overrides: HashMap<String, String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -97,6 +103,11 @@ pub struct DecoratedUser {
     pub plan_max_devices: i64,
     /// The cap that applies: personal override, else the plan's. 0 = none.
     pub device_limit: i64,
+    /// The plan's source variant choices (`primary_source_id -> mirror_source_id`).
+    pub plan_source_overrides: HashMap<String, String>,
+    /// Effective source variant choices: personal override wins per primary source,
+    /// else the plan's.
+    pub effective_source_overrides: HashMap<String, String>,
 }
 
 impl Deref for DecoratedUser {
@@ -109,6 +120,8 @@ impl Deref for DecoratedUser {
 impl DecoratedUser {
     pub fn decorate(user: User, plan: Option<&Plan>) -> Self {
         let plan_max = plan.map_or(0, |p| p.max_devices);
+        let plan_sources = plan.map(|p| p.source_overrides.clone()).unwrap_or_default();
+        let effective_sources = effective_source_overrides(&user.source_overrides, &plan_sources);
         Self {
             plan_name: plan.map_or_else(|| user.plan_id.clone(), |p| p.name.clone()),
             price_cents: plan.map_or(0, |p| p.price_cents),
@@ -117,6 +130,8 @@ impl DecoratedUser {
             plan_categories: plan.map(|p| p.category_ids.clone()).unwrap_or_default(),
             plan_max_devices: plan_max,
             device_limit: effective_device_limit(user.max_devices, plan_max),
+            plan_source_overrides: plan_sources,
+            effective_source_overrides: effective_sources,
             user,
         }
     }
@@ -151,6 +166,19 @@ pub fn effective_device_limit(personal: Option<i64>, plan_limit: i64) -> i64 {
         Some(p) if p >= 0 => p,
         _ => plan_limit.max(0),
     }
+}
+
+/// Effective per-primary-source substitution map: a personal entry overrides the
+/// plan's choice (including pinning back to the primary source id itself).
+pub fn effective_source_overrides(
+    personal: &HashMap<String, String>,
+    plan: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut out = plan.clone();
+    for (primary, selected) in personal {
+        out.insert(primary.clone(), selected.clone());
+    }
+    out
 }
 
 /// Incident severities, worst last. `Operational` is the implicit

@@ -379,12 +379,24 @@ export default function CatalogPanel({
     {
       title: 'Источник',
       key: 'source',
-      width: 130,
-      render: (_, ch) => (
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          {ch.builtin ? 'этот сервер' : (sourceName.get(ch.source_id) || 'вручную')}
-        </Typography.Text>
-      ),
+      width: 170,
+      render: (_, ch) => {
+        if (ch.builtin) {
+          return <Typography.Text type="secondary" style={{ fontSize: 12 }}>этот сервер</Typography.Text>;
+        }
+        const base = sourceName.get(ch.source_id) || 'вручную';
+        const mirrors = (ch.mirrors || []).map((id) => sourceName.get(id)).filter(Boolean);
+        return (
+          <Space direction="vertical" size={0}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>{base}</Typography.Text>
+            {mirrors.length ? (
+              <Typography.Text type="secondary" style={{ fontSize: 11 }} title={mirrors.join(', ')}>
+                {`+ ${mirrors.join(', ')}`}
+              </Typography.Text>
+            ) : null}
+          </Space>
+        );
+      },
     },
     {
       title: 'В эфире',

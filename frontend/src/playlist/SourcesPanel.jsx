@@ -45,6 +45,10 @@ export default function SourcesPanel({
     }
   };
 
+  const sources = catalog?.sources || [];
+  const sourceById = new Map(sources.map((s) => [s.id, s]));
+  const hasMirrors = (id) => sources.some((s) => s.mirror_of === id);
+
   const openDialog = (source) => {
     setEditing(source || null);
     form.setFieldsValue({
@@ -52,26 +56,30 @@ export default function SourcesPanel({
       url: source?.url || '',
       auto_refresh: source ? source.auto_refresh !== false : true,
       interval_hours: source?.interval_hours || DEFAULT_INTERVAL,
+      mirror_of: source?.mirror_of || '',
     });
     setOpen(true);
   };
 
   const save = async () => {
     const v = await form.validateFields();
+    const mirror_of = v.mirror_of || null;
+    const mirrorChanged = !!editing && (editing.mirror_of || null) !== mirror_of;
     const payload = {
       name: v.name.trim(),
       url: v.url.trim(),
       auto_refresh: !!v.auto_refresh,
       interval_hours: v.interval_hours || DEFAULT_INTERVAL,
+      mirror_of,
     };
-    const created = await guarded(async () => {
+    const saved = await guarded(async () => {
       if (editing) return api.patch(`/admin/api/catalog/sources/${editing.id}`, payload);
       return api.post('/admin/api/catalog/sources', payload);
     }, 'Источник сохранён');
-    if (!created) return;
+    if (!saved) return;
     setOpen(false);
-    // A brand-new source is useless until it is imported, so do it right away.
-    if (!editing) await syncOne(created.id);
+    // A brand-new source or a re-linked mirror is empty until imported.
+    if (!editing || mirrorChanged) await syncOne(saved.id);
   };
 
   const syncOne = async (id) => {
@@ -109,20 +117,24 @@ export default function SourcesPanel({
     }
   };
 
-  const sources = catalog?.sources || [];
-
   const columns = [
     {
       title: 'Источник',
       key: 'name',
-      render: (_, s) => (
-        <Space direction="vertical" size={0}>
-          <strong>{s.name}</strong>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }} copyable={{ text: s.url }}>
-            {s.url.length > 64 ? `${s.url.slice(0, 64)}…` : s.url}
-          </Typography.Text>
-        </Space>
-      ),
+      render: (_, s) => {
+        const parent = s.mirror_of ? sourceById.get(s.mirror_of) : null;
+        return (
+          <Space direction="vertical" size={2}>
+            <Space size={6} wrap>
+              <strong>{s.name}</strong>
+              {parent ? <Tag color="geekblue">{`зеркало «${parent.name}»`}</Tag> : null}
+            </Space>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }} copyable={{ text: s.url }}>
+              {s.url.length > 64 ? `${s.url.slice(0, 64)}…` : s.url}
+            </Typography.Text>
+          </Space>
+        );
+      },
     },
     {
       title: 'Включён',
@@ -184,7 +196,11 @@ export default function SourcesPanel({
           <Space direction="vertical" size={0}>
             <span>{s.last_sync_at || '—'}</span>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {s.last_count ? `${s.last_count} каналов` : 'ещё не загружался'}
+              {s.mirror_of
+                ? (s.last_count
+                  ? `совпало ${s.matched_count || 0}${s.exclusive_count ? ` · своих ${s.exclusive_count}` : ''}`
+                  : 'ещё не загружался')
+                : (s.last_count ? `${s.last_count} каналов` : 'ещё не загружался')}
             </Typography.Text>
           </Space>
         )),
@@ -290,6 +306,21 @@ export default function SourcesPanel({
             ]}
           >
             <Input placeholder="http://provider.tv/get.php?username=…&type=m3u_plus" />
+          </Form.Item>
+          <Form.Item
+            name="mirror_of"
+            label="Копировать правки из источника (зеркало)"
+            tooltip="Если выбрать базовый источник, каналы сопоставятся с ним по tvg-id и унаследуют все его переименования, категории и отключения — без дубликатов в каталоге. В тарифах и карточках клиентов можно будет выбрать, какой источник использовать."
+          >
+            <Select
+              disabled={!!editing && hasMirrors(editing.id)}
+              options={[
+                { value: '', label: 'Независимый источник' },
+                ...sources
+                  .filter((s) => !s.mirror_of && s.id !== editing?.id)
+                  .map((s) => ({ value: s.id, label: `Зеркало «${s.name}»` })),
+              ]}
+            />
           </Form.Item>
           <Form.Item
             name="auto_refresh"

@@ -36,7 +36,7 @@ use crate::news::notices::{parse_cookie_header, serialize_cookies};
 use crate::news::providernews::NewsPatch;
 use crate::notify::notify::{ContentChange, newsletter_recipients, validate_newsletter, validate_subscription};
 use crate::playlist::hls::is_hls_url;
-use crate::playlist::model::{INFO_CHANNEL_ID, INFO_MEDIA_CHANNEL_ID};
+use crate::playlist::model::{INFO_CHANNEL_ID, INFO_MEDIA_CHANNEL_ID, Source};
 use crate::render::status::{status_summary, with_provider_notices};
 
 // ===========================================================================
@@ -105,7 +105,7 @@ pub fn plan_json(p: &Plan, names: &HashMap<String, String>) -> Value {
         "billing_period": p.billing_period, "price": format_price(p.price_cents, &p.currency),
         "category_ids": p.category_ids,
         "features": p.category_ids.iter().filter_map(|id| names.get(id)).collect::<Vec<_>>(),
-        "max_devices": p.max_devices, "sort": p.sort,
+        "max_devices": p.max_devices, "source_overrides": p.source_overrides, "sort": p.sort,
     })
 }
 
@@ -125,6 +125,9 @@ pub fn decorate_user(st: &AppState, u: &DecoratedUser) -> Value {
         "days_left": days_left(u.expires_at.as_deref(), jiff::Timestamp::now(), &st.config.tz),
         "active": u.active, "status": status, "status_label": status.label(), "status_color": status.color(),
         "max_devices": u.max_devices, "plan_max_devices": u.plan_max_devices, "device_limit": u.device_limit,
+        "source_overrides": u.source_overrides,
+        "plan_source_overrides": u.plan_source_overrides,
+        "effective_source_overrides": u.effective_source_overrides,
         "m3u_url": format!("{base}/u/{}/playlist.m3u", u.token),
         "hls_url": user_stream_url(&u.token, base),
     })
@@ -178,6 +181,54 @@ pub fn parse_plan_categories(v: &Value, known: &HashSet<String>) -> Result<Vec<S
         return Err(format!("unknown category: {bad}"));
     }
     Ok(ids)
+}
+
+/// Validate a `source_overrides` object mapping `primary_source_id -> selected_source_id`.
+/// Empty/null values clear the entry (inherit default). When `allow_primary_pin`
+/// is true (customer overrides), pinning `primary_id -> primary_id` is kept so
+/// a customer can override a plan's mirror back to the primary source.
+pub fn parse_source_overrides(
+    v: &Value,
+    sources: &[Source],
+    allow_primary_pin: bool,
+) -> Result<HashMap<String, String>, String> {
+    if v.is_null() {
+        return Ok(HashMap::new());
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "source_overrides must be an object".to_owned())?;
+    let mut out = HashMap::new();
+    for (primary_id, raw) in obj {
+        let Some(primary) = sources.iter().find(|s| s.id == *primary_id) else {
+            return Err(format!("unknown source: {primary_id}"));
+        };
+        if primary.mirror_of.is_some() {
+            return Err(format!("source is not a primary source: {primary_id}"));
+        }
+        let selected = match raw {
+            Value::Null => continue,
+            Value::String(s) => s.trim(),
+            _ => return Err("source_overrides values must be source ids or null".into()),
+        };
+        if selected.is_empty() {
+            continue;
+        }
+        if selected == primary_id {
+            if allow_primary_pin {
+                out.insert(primary_id.clone(), selected.to_owned());
+            }
+            continue;
+        }
+        let valid_mirror = sources
+            .iter()
+            .any(|s| s.id == selected && s.mirror_of.as_deref() == Some(primary_id.as_str()));
+        if !valid_mirror {
+            return Err(format!("source {selected} is not a mirror of {primary_id}"));
+        }
+        out.insert(primary_id.clone(), selected.to_owned());
+    }
+    Ok(out)
 }
 
 /// What a plan edit added to / took away from its customers.
@@ -536,6 +587,7 @@ async fn state(State(st): State<AppState>) -> ApiResult {
         "settings": public_settings(&st.store.settings()),
         "providerNews": st.news.view(),
         "plans": st.store.plans().iter().map(|p| plan_json(p, &names)).collect::<Vec<_>>(),
+        "sources": catalog.sources.iter().map(|s| json!({ "id": s.id, "name": s.name, "mirror_of": s.mirror_of })).collect::<Vec<_>>(),
         // Headline numbers only: the rows are paged through /api/catalog/channels.
         "catalog": {
             "sources": catalog.sources.len(),
@@ -599,10 +651,28 @@ async fn create_user(State(st): State<AppState>, b: Option<Json<Value>>) -> ApiR
     }
     let expires = expires_field(&b)?.flatten();
     let active = b.get("active").is_none_or(crate::notify::notify::truthy);
-    let u = st
+    let source_overrides = match b.get("source_overrides") {
+        None => None,
+        Some(v) => Some(parse_source_overrides(v, &st.catalog.sources(), true).map_err(ApiError::bad)?),
+    };
+    let mut u = st
         .store
         .create_user(username, plan_id.clone(), expires, active, None)
         .await?;
+    if let Some(overrides) = source_overrides.filter(|m| !m.is_empty())
+        && let Some(updated) = st
+            .store
+            .update_user(
+                u.id,
+                UserPatch {
+                    source_overrides: Some(overrides),
+                    ..UserPatch::default()
+                },
+            )
+            .await?
+    {
+        u = updated;
+    }
     tracing::info!(target: "admin", user_id = u.id, username = %u.username, %plan_id, "user created");
     spawn_regen(&st.channels, u.id, "admin user created");
     st.media.schedule_build_for_clients("client created");
@@ -620,12 +690,17 @@ async fn update_user(State(st): State<AppState>, UrlPath(id): UrlPath<i64>, b: O
         None => None,
         Some(v) => Some(parse_max_devices(v, true).map_err(ApiError::bad)?),
     };
+    let source_overrides = match b.get("source_overrides") {
+        None => None,
+        Some(v) => Some(parse_source_overrides(v, &st.catalog.sources(), true).map_err(ApiError::bad)?),
+    };
     let patch = UserPatch {
         username: b.get("username").map(|v| str_of(Some(v))),
         plan_id: plan_id.clone(),
         expires_at: expires_field(&b)?,
         active: b.get("active").map(crate::notify::notify::truthy),
         max_devices,
+        source_overrides,
     };
     let renewed_field = patch.expires_at.is_some();
     let u = st.store.update_user(id, patch).await?.ok_or_else(ApiError::not_found)?;
@@ -840,6 +915,10 @@ async fn create_plan(State(st): State<AppState>, b: Option<Json<Value>>) -> ApiR
     let max = parse_max_devices(b.get("max_devices").unwrap_or(&json!(0)), false)
         .map_err(ApiError::bad)?
         .unwrap_or(0);
+    let source_overrides = match b.get("source_overrides") {
+        None => HashMap::new(),
+        Some(v) => parse_source_overrides(v, &st.catalog.sources(), false).map_err(ApiError::bad)?,
+    };
     let plan = st
         .store
         .create_plan(NewPlan {
@@ -849,6 +928,7 @@ async fn create_plan(State(st): State<AppState>, b: Option<Json<Value>>) -> ApiR
             billing_period: period,
             category_ids: categories,
             max_devices: max,
+            source_overrides,
         })
         .await?;
     tracing::info!(target: "admin", plan_id = %plan.id, name = %plan.name, categories = plan.category_ids.len(), "plan created");
@@ -879,6 +959,9 @@ async fn update_plan(State(st): State<AppState>, UrlPath(id): UrlPath<String>, b
     if let Some(v) = b.get("category_ids") {
         let known: HashSet<String> = category_names(&st).into_keys().collect();
         patch.category_ids = Some(parse_plan_categories(v, &known).map_err(ApiError::bad)?);
+    }
+    if let Some(v) = b.get("source_overrides") {
+        patch.source_overrides = Some(parse_source_overrides(v, &st.catalog.sources(), false).map_err(ApiError::bad)?);
     }
     let categories_changed = patch.category_ids.is_some();
     let updated = st
@@ -1253,6 +1336,7 @@ mod tests {
             sort: 1.0,
             category_ids: vec![],
             max_devices: 0,
+            source_overrides: HashMap::new(),
             extra: Map::new(),
         }
     }

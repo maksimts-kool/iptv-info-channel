@@ -94,19 +94,32 @@ pub fn render_user_playlist(st: &AppState, user: &DecoratedUser, tag: &str) -> S
             overrides: Some(&overrides),
             locked: is_locked(st, user),
             plan: Some(&plan),
+            sources: Some(&user.effective_source_overrides),
         },
     )
     .into_iter()
     .filter(|e| e.channel.id != INFO_MEDIA_CHANNEL_ID || has_media)
     .collect();
-    let sources_used: std::collections::HashSet<&str> =
-        entries.iter().filter_map(|e| e.channel.source_id.as_deref()).collect();
-    let epg_urls: Vec<String> = catalog
-        .sources
-        .iter()
-        .filter(|s| !s.epg_url.is_empty() && sources_used.contains(s.id.as_str()))
-        .map(|s| s.epg_url.clone())
-        .collect();
+    let sources_used: std::collections::HashSet<&str> = entries.iter().filter_map(|e| e.stream.source_id).collect();
+    let mut epg_urls: Vec<String> = Vec::new();
+    for s in catalog.sources.iter().filter(|s| sources_used.contains(s.id.as_str())) {
+        let epg = if s.epg_url.is_empty() {
+            s.mirror_of.as_deref().and_then(|pid| {
+                catalog
+                    .sources
+                    .iter()
+                    .find(|p| p.id == pid && !p.epg_url.is_empty())
+                    .map(|p| p.epg_url.as_str())
+            })
+        } else {
+            Some(s.epg_url.as_str())
+        };
+        if let Some(url) = epg
+            && !epg_urls.iter().any(|u| u == url)
+        {
+            epg_urls.push(url.to_owned());
+        }
+    }
     build_user_playlist(
         &user.token,
         &user.username,
@@ -376,6 +389,7 @@ async fn media_file(
                     overrides: Some(&overrides),
                     locked: is_locked(&st, &user),
                     plan: Some(&plan),
+                    sources: Some(&user.effective_source_overrides),
                 },
             )
             .allowed

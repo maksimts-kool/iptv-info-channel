@@ -22,20 +22,22 @@ use crate::playlist::catalog::{CategoryPatch, ChannelPatch, ChannelQuery, Overri
 use crate::playlist::m3u::Attrs;
 use crate::playlist::model::{
     Category, Channel, Counts, INFO_CATEGORY_ID, INFO_CHANNEL_ID, INFO_MEDIA_CHANNEL_ID, REFRESH_INTERVALS, Resolve,
-    Source, UserOverrides, category_enabled_for, effective_enabled, resolve_user_channels,
+    Source, StreamStatus, UserOverrides, category_enabled_for, effective_enabled, resolve_channel_stream,
+    resolve_user_channels,
 };
 
 // ===========================================================================
 // Pure view models + validation
 // ===========================================================================
 
-pub fn source_json(s: &Source, due_at: Option<i64>) -> Value {
+pub fn source_json(s: &Source, due_at: Option<i64>, matched: usize, exclusive: usize) -> Value {
     json!({
         "id": s.id, "name": s.name, "url": s.url, "enabled": s.enabled, "auto_refresh": s.auto_refresh,
         "interval_hours": s.interval_hours.unwrap_or(0.0),
         // Epoch-ms of the next unattended re-download; null = manual only.
         "next_sync_ms": due_at,
         "epg_url": s.epg_url, "last_sync_at": s.last_sync_at, "last_error": s.last_error, "last_count": s.last_count,
+        "mirror_of": s.mirror_of, "matched_count": matched, "exclusive_count": exclusive,
     })
 }
 
@@ -47,10 +49,10 @@ pub fn category_json(c: &Category, counts: &HashMap<String, Counts>) -> Value {
     })
 }
 
-pub fn channel_json(c: &Channel) -> Value {
+pub fn channel_json(c: &Channel, mirrors: &[String]) -> Value {
     json!({
         "id": c.id, "name": c.name, "original_name": c.original_name, "category_id": c.category_id,
-        "source_id": c.source_id, "url": c.url,
+        "source_id": c.source_id, "url": c.url, "mirrors": mirrors,
         "logo": c.attrs.get("tvg-logo").cloned().unwrap_or_default(),
         "tvg_id": c.attrs.get("tvg-id").cloned().unwrap_or_default(),
         "enabled": c.enabled, "builtin": c.builtin, "custom": c.custom, "missing": c.missing,
@@ -97,6 +99,16 @@ pub fn validate_source(b: &Value, partial: bool) -> Result<SourcePatch, String> 
             return Err(format!("interval_hours must be one of: {}", list.join(", ")));
         };
         out.interval_hours = Some(h);
+    }
+    if let Some(m) = b.get("mirror_of") {
+        match m {
+            Value::Null => out.mirror_of = Some(None),
+            Value::String(s) => {
+                let clean = s.trim();
+                out.mirror_of = Some((!clean.is_empty()).then(|| clean.to_owned()));
+            }
+            _ => return Err("mirror_of must be a source id or null".into()),
+        }
     }
     Ok(out)
 }
@@ -281,10 +293,17 @@ pub fn catalog_overview(st: &AppState) -> Value {
     let data = st.catalog.read();
     let live = data.channels.iter().filter(|c| !c.missing);
     json!({
-        "sources": data.sources.iter().map(|s| source_json(s, st.catalog.source_due_at(s))).collect::<Vec<_>>(),
+        "sources": data.sources.iter().map(|s| {
+            let (matched, exclusive) = if s.mirror_of.is_some() {
+                st.catalog.mirror_counts(&s.id)
+            } else {
+                (0, 0)
+            };
+            source_json(s, st.catalog.source_due_at(s), matched, exclusive)
+        }).collect::<Vec<_>>(),
         "refreshIntervals": REFRESH_INTERVALS,
         "autoRefreshEnabled": st.config.catalog.auto_refresh,
-        "plans": plans.iter().map(|p| json!({ "id": p.id, "name": p.name, "category_ids": p.category_ids })).collect::<Vec<_>>(),
+        "plans": plans.iter().map(|p| json!({ "id": p.id, "name": p.name, "category_ids": p.category_ids, "source_overrides": p.source_overrides })).collect::<Vec<_>>(),
         "totals": {
             "channels": live.clone().count(),
             "enabled": live.filter(|c| c.enabled).count(),
@@ -302,8 +321,33 @@ async fn overview(State(st): State<AppState>) -> ApiResult {
     ok(catalog_overview(&st))
 }
 
+fn validate_mirror_target(st: &AppState, self_id: Option<&str>, target: Option<&str>) -> Result<(), ApiError> {
+    let Some(target_id) = target else {
+        return Ok(());
+    };
+    if self_id == Some(target_id) {
+        return Err(ApiError::bad("источник не может быть зеркалом самого себя"));
+    }
+    let Some(parent) = st.catalog.source(target_id) else {
+        return Err(ApiError::bad("базовый источник не найден"));
+    };
+    if parent.mirror_of.is_some() {
+        return Err(ApiError::bad("нельзя выбрать зеркальный источник в качестве базового"));
+    }
+    if let Some(id) = self_id
+        && st.catalog.has_mirrors(id)
+    {
+        return Err(ApiError::conflict(
+            "у этого источника уже есть зеркала — сначала отвяжите их",
+        ));
+    }
+    Ok(())
+}
+
 async fn create_source(State(st): State<AppState>, b: Option<Json<Value>>) -> ApiResult {
     let v = validate_source(&body(b), false).map_err(ApiError::bad)?;
+    let mirror_of = v.mirror_of.flatten();
+    validate_mirror_target(&st, None, mirror_of.as_deref())?;
     let s = st
         .catalog
         .create_source(
@@ -312,29 +356,47 @@ async fn create_source(State(st): State<AppState>, b: Option<Json<Value>>) -> Ap
             v.enabled.unwrap_or(true),
             v.auto_refresh.unwrap_or(true),
             v.interval_hours,
+            mirror_of,
         )
         .await?;
-    tracing::info!(target: "admin", source_id = %s.id, name = %s.name, "playlist source created");
-    created(source_json(&s, st.catalog.source_due_at(&s)))
+    tracing::info!(target: "admin", source_id = %s.id, name = %s.name, mirror_of = ?s.mirror_of, "playlist source created");
+    created(source_json(&s, st.catalog.source_due_at(&s), 0, 0))
 }
 
 async fn update_source(State(st): State<AppState>, UrlPath(id): UrlPath<String>, b: Option<Json<Value>>) -> ApiResult {
-    if st.catalog.source(&id).is_none() {
-        return Err(ApiError::not_found());
-    }
+    let existing = st.catalog.source(&id).ok_or_else(ApiError::not_found)?;
     let v = validate_source(&body(b), true).map_err(ApiError::bad)?;
+    if let Some(ref target) = v.mirror_of {
+        validate_mirror_target(&st, Some(&id), target.as_deref())?;
+    }
+    let mirror_changed = v.mirror_of.as_ref().is_some_and(|next| *next != existing.mirror_of);
     let s = st
         .catalog
         .update_source(&id, v)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    ok(source_json(&s, st.catalog.source_due_at(&s)))
+    if mirror_changed {
+        st.store.remove_source_overrides(&id).await?;
+    }
+    let (matched, exclusive) = if s.mirror_of.is_some() {
+        st.catalog.mirror_counts(&s.id)
+    } else {
+        (0, 0)
+    };
+    ok(source_json(&s, st.catalog.source_due_at(&s), matched, exclusive))
 }
 
 async fn delete_source(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    if st.catalog.source(&id).is_none() {
+        return Err(ApiError::not_found());
+    }
+    if st.catalog.has_mirrors(&id) {
+        return Err(ApiError::conflict("сначала удалите или отвяжите зеркальные источники"));
+    }
     if !st.catalog.remove_source(&id).await? {
         return Err(ApiError::not_found());
     }
+    st.store.remove_source_overrides(&id).await?;
     tracing::info!(target: "admin", source_id = %id, "playlist source deleted");
     ok(json!({ "ok": true }))
 }
@@ -410,9 +472,12 @@ async fn delete_category(State(st): State<AppState>, UrlPath(id): UrlPath<String
 async fn list_channels(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let params = parse_channel_query(&q);
     let (total, rows) = st.catalog.query_channels(&params);
-    ok(
-        json!({ "total": total, "page": params.page, "pageSize": params.page_size, "rows": rows.iter().map(channel_json).collect::<Vec<_>>() }),
-    )
+    let mirrors = st.catalog.channel_mirrors();
+    let empty: Vec<String> = Vec::new();
+    ok(json!({
+        "total": total, "page": params.page, "pageSize": params.page_size,
+        "rows": rows.iter().map(|c| channel_json(c, mirrors.get(&c.id).unwrap_or(&empty))).collect::<Vec<_>>(),
+    }))
 }
 
 async fn create_channel(State(st): State<AppState>, b: Option<Json<Value>>) -> ApiResult {
@@ -433,7 +498,7 @@ async fn create_channel(State(st): State<AppState>, b: Option<Json<Value>>) -> A
         .catalog
         .create_channel(&name, &url, &category, Attrs::new(), true)
         .await?;
-    created(channel_json(&c))
+    created(channel_json(&c, &[]))
 }
 
 async fn update_channel(State(st): State<AppState>, UrlPath(id): UrlPath<String>, b: Option<Json<Value>>) -> ApiResult {
@@ -449,7 +514,8 @@ async fn update_channel(State(st): State<AppState>, UrlPath(id): UrlPath<String>
         .update_channel(&id, &v)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    ok(channel_json(&c))
+    let mirrors = st.catalog.channel_mirrors();
+    ok(channel_json(&c, mirrors.get(&c.id).map_or(&[], Vec::as_slice)))
 }
 
 /// `ids` targets a selection; `filter` targets everything matching the
@@ -490,7 +556,8 @@ async fn user_channels(
     let locked = is_locked(&st, &user);
     let overrides = st.catalog.overrides(user.id);
     let plan = user.plan_category_set();
-    let counts = st.catalog.category_counts();
+    let sources = Some(&user.effective_source_overrides);
+    let counts = st.catalog.category_counts_for(sources);
     let categories: Vec<Value> = sorted_categories(&st)
         .iter()
         .map(|c| {
@@ -509,29 +576,32 @@ async fn user_channels(
     let params = parse_channel_query(&q);
     let (total, rows) = st.catalog.query_channels(&params);
     let has_media = st.media.loop_dir_for(&user).is_some();
-    let visible = {
-        let data = st.catalog.read();
-        resolve_user_channels(
-            &data,
-            Resolve {
-                overrides: Some(&overrides),
-                locked,
-                plan: Some(&plan),
-            },
-        )
-        .iter()
-        .filter(|e| e.channel.id != INFO_MEDIA_CHANNEL_ID || has_media)
-        .count()
-    };
+    let data = st.catalog.read();
+    let visible = resolve_user_channels(
+        &data,
+        Resolve {
+            overrides: Some(&overrides),
+            locked,
+            plan: Some(&plan),
+            sources,
+        },
+    )
+    .iter()
+    .filter(|e| e.channel.id != INFO_MEDIA_CHANNEL_ID || has_media)
+    .count();
     let rows: Vec<Value> = rows
         .iter()
         .map(|ch| {
-            let mut v = channel_json(ch);
+            let mut v = channel_json(ch, &[]);
+            let in_source =
+                ch.builtin || matches!(resolve_channel_stream(&data, ch, sources), StreamStatus::Available(_));
             let personal = personal_row_json(ch.enabled, overrides.channels.get(&ch.id).copied(), locked, ch.builtin);
-            let effective = personal["effective"].as_bool().unwrap_or(false)
+            let effective = in_source
+                && personal["effective"].as_bool().unwrap_or(false)
                 && category_effective.get(&ch.category_id).copied() != Some(false);
             if let (Some(o), Some(p)) = (v.as_object_mut(), personal.as_object()) {
                 o.extend(p.clone());
+                o.insert("in_source".into(), json!(in_source));
                 o.insert("effective".into(), json!(effective));
             }
             v
